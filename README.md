@@ -1,31 +1,29 @@
-# 🌍 Juego: Países de Europa
+# � Juego: Accidentes Geográficos de América
 
-**Juego interactivo para aprender y practicar los países de Europa**, desarrollado con **React**, **Vite** y **Tailwind CSS**.
-Ideal para estudiantes, docentes o cualquier persona que quiera mejorar geografía europea de forma amena.
-
-Puedes jugarlo Online aqui: https://eberhm.github.io/europe-countries-game/
+**Juego interactivo para aprender y practicar los accidentes geográficos de América**, desarrollado con **React**, **Vite** y **Tailwind CSS**.
+Ideal para estudiantes, docentes o cualquier persona que quiera mejorar su conocimiento de la geografía americana de forma amena.
 
 ---
 
 ## 🎯 Objetivo del juego
 
-El mapa resalta un país en azul. Tu misión es **escribir correctamente su nombre** en el idioma seleccionado.
+El mapa resalta un accidente geográfico en azul (montañas, ríos, lagos, cordilleras, etc.). Tu misión es **escribir correctamente su nombre**.
 
 * ✅ **8 puntos** si aciertas al primer intento.
 * ➖ Cada error resta **2 puntos** (mínimo 0).
-* ❌ Con **4 errores** se revela el nombre y el país queda en rojo.
-* 🔎 **Enter en blanco** hace zoom al país activo (×2, luego ×3 y a la tercera se reinicia). No cuenta como intento.
+* ❌ Con **4 errores** se revela el nombre y el accidente geográfico queda en rojo.
+* 🔎 **Enter en blanco** hace zoom al accidente geográfico activo (×2, luego ×3 y a la tercera se reinicia). No cuenta como intento.
 
 ---
 
-## 🗣️ Idiomas disponibles
+## �️ Accidentes geográficos incluidos
 
-* Castellano
-* Català
-* Valencià
-* Euskara
-* Galego
-* Aranés
+* Cordilleras y montañas
+* Ríos principales
+* Lagos y lagunas
+* Golfos y bahías
+* Penínsulas
+* Volcanes destacados
 
 ---
 
@@ -33,9 +31,10 @@ El mapa resalta un país en azul. Tu misión es **escribir correctamente su nomb
 
 * Interfaz ligera y responsive.
 * Animaciones suaves (Framer Motion).
-* Acepta **alias y acentos** comunes por idioma (p. ej., “Países Bajos / Holanda”).
+* Acepta **alias y acentos** comunes (p. ej., "Cordillera de los Andes / Andes").
 * Puntuación en tiempo real y resumen de aciertos/errores.
-* Zoom contextual sobre el país activo.
+* Zoom contextual sobre el accidente geográfico activo.
+* Cobertura completa del continente americano.
 
 ---
 
@@ -85,13 +84,15 @@ Los archivos optimizados quedan en `dist/`.
 * **Mapa/zoom**: por defecto se desactiva el zoom con rueda del ratón para evitar un warning del navegador.
 
   * Si quieres volver a activarlo, elimina la prop `filterZoomEvent` del componente `ZoomableGroup`.
+* **Datos geográficos**: el juego incluye los principales accidentes geográficos de Norte, Centro y Sudamérica.
 
 ---
 
 ## 📦 Datos geográficos
 
-* TopoJSON de Europa: proyecto público *leakyMirror/map-of-europe*.
-* Se normalizan algunos nombres (p. ej., “Czech Republic” → “Czechia”, “Holy See” → “Vatican”) y se filtran países extraeuropeos.
+* TopoJSON de América: datos geográficos de accidentes geográficos del continente americano.
+* Se incluyen accidentes geográficos desde Alaska hasta la Patagonia.
+* Los nombres están normalizados para facilitar la búsqueda y reconocimiento.
 
 ---
 

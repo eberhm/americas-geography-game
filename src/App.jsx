@@ -1,921 +1,705 @@
-import React, { useMemo, useState, useEffect, useRef } from "react";
-import { ComposableMap, Geographies, Geography, ZoomableGroup, Marker } from "react-simple-maps";
-import { motion, AnimatePresence } from "framer-motion";
-import { geoCentroid } from "d3-geo";
-import { feature as topojsonFeature } from "topojson-client";
+// @ts-nocheck
+/* global ol */
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import features from "./features";
 
-// TopoJSON con los países de Europa del repo leakyMirror/map-of-europe
-// Incluye países europeos (y también Israel); filtramos los no europeos vía ALLOWED_SET
-const EUROPE_TOPO =
-  "https://raw.githubusercontent.com/leakyMirror/map-of-europe/master/TopoJSON/europe.topojson"; // leakyMirror/map-of-europe TopoJSON
+// === Configuración de OpenLayers ===
+const OL_VERSION = "v9.1.0";
+const OL_CSS = `https://cdn.jsdelivr.net/npm/ol@${OL_VERSION}/ol.css`;
+const OL_JS = `https://cdn.jsdelivr.net/npm/ol@${OL_VERSION}/dist/ol.js`;
 
-// Paleta de colores
-const COLORS = {
-  base: "#c8f7c5", // verde pastel
-  highlight: "#1e3a8a", // azul fuerte
-  highlightLevels: ["#1e3a8a", "#2b4a9e", "#4f6dbd", "#7f97d8"], // se degrada con cada comprobación
-  correct: ["#16a34a", "#22c55e", "#4ade80", "#86efac"], // 0,1,2,3 errores
-  failed: "#ef4444", // rojo
-  stroke: "#0f172a",
-};
+function loadCssOnce(href) {
+  if (document.querySelector(`link[data-ol-css][href="${href}"]`)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  link.setAttribute("data-ol-css", "1");
+  document.head.appendChild(link);
+}
 
-// ===== Normalizaciones de nombres procedentes del TopoJSON =====
-// Algunas fuentes nombran ciertos países con variantes. Las convertimos a las claves usadas en ALLOWED_SET/COUNTRY_NAMES.
-const NAME_NORMALIZATION_FIXES = {
-  "Holy See": "Vatican",
-  "San Marino": "SanMarino",
-  "Russian Federation": "Russia",
-  "Republic of Moldova": "Moldova",
-  "Moldova, Republic of": "Moldova",
-  "Czech Republic": "Czechia",
-  // North Macedonia variants present in some TopoJSON builds
-  "Macedonia": "North Macedonia",
-  "Republic of North Macedonia": "North Macedonia",
-  "Republic of Macedonia": "North Macedonia",
-  "Macedonia, The Former Yugoslav Republic of": "North Macedonia",
-  "The former Yugoslav Republic of Macedonia": "North Macedonia",
-  "F.Y.R.O.M.": "North Macedonia",
-  "FYROM": "North Macedonia",
-  "UK": "United Kingdom",
-};
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[data-ol-js][src="${src}"]`)) {
+      resolve();
+      return;
+    }
+    const s = document.createElement("script");
+    s.src = src;
+    s.async = true;
+    s.defer = true;
+    s.setAttribute("data-ol-js", "1");
+    s.onload = () => resolve();
+    s.onerror = (e) => reject(e);
+    document.head.appendChild(s);
+  });
+}
 
-// ===== I18N =====
-
-
-
-
+// === i18n: lenguas oficiales de España ===
 const LANGS = [
-  { code: "es", label: "Castellano", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9a/Flag_of_Spain.svg/32px-Flag_of_Spain.svg.png?20240115205409" },
-  { code: "ca", label: "Català", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/c/ce/Flag_of_Catalonia.svg/32px-Flag_of_Catalonia.svg.png?20110219075516" },
-  { code: "val", label: "Valencià", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/1/16/Flag_of_the_Valencian_Community_%282x3%29.svg/32px-Flag_of_the_Valencian_Community_%282x3%29.svg.png?20170405094718" },
-  { code: "eu", label: "Euskara", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2d/Flag_of_the_Basque_Country.svg/32px-Flag_of_the_Basque_Country.svg.png?20150905102146" },
-  { code: "gl", label: "Galego", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/6/64/Flag_of_Galicia.svg/32px-Flag_of_Galicia.svg.png?20060226234755" },
-  { code: "oc", label: "Aranés", flag: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/38/Flag-Val_d%27Aran.svg/32px-Flag-Val_d%27Aran.svg.png?20241207210123" },
+  { code: 'es', label: 'Español' },
+  { code: 'ca', label: 'Català' },
+  { code: 'gl', label: 'Galego' },
+  { code: 'eu', label: 'Euskara' },
+  { code: 'oc', label: 'Aranés' },
 ];
 
-const UI = {
-  es: {
-    title: "Juego: Países de Europa",
-    subtitle: "Escribe el nombre del país que está resaltado en azul.",
-    points: "Puntos",
-    right: "Acertados",
-    wrong: "Errados",
-    pending: "Pendientes",
-    placeholder: "Escribe el nombre del país",
-    check: "Comprobar",
-    reset: "Reiniciar",
-    rules: [
-      "+8 puntos si aciertas a la primera. Cada error resta 2 puntos (mínimo 0 por país).",
-      "Tras 4 errores se revela el nombre y el país queda en rojo.",
-      "La intensidad del verde disminuye con cada error antes de acertar.",
-      "Enter en blanco: zoom al país activo (×2, luego ×3, y a la tercera se resetea). No cuenta como intento.",
-    ],
-    correct: (g) => `¡Correcto! +${g} puntos`,
-    reveal: (name) => `Se revela: ${name} (0 puntos)`,
-    tryAgain: "No es correcto. ¡Inténtalo de nuevo!",
-    attempts: "Intentos",
-    languageLabel: "Idioma",
-    languages: { es: "Castellano", ca: "Catalán", val: "Valenciano", eu: "Euskera", gl: "Gallego", oc: "Aranés" },
-  },
-  ca: {
-    title: "Joc: Països d'Europa",
-    subtitle: "Escriu el nom del país ressaltat en blau.",
-    points: "Punts",
-    right: "Encerts",
-    wrong: "Errors",
-    pending: "Pendents",
-    placeholder: "Escriu el nom del país",
-    check: "Comprovar",
-    reset: "Reinicia",
-    rules: [
-      "+8 punts si encertes a la primera. Cada errada resta 2 punts (mínim 0 per país).",
-      "Amb 4 errades es revela el nom i el país queda en roig.",
-      "La intensitat del verd disminueix amb cada errada abans d'encertar.",
-      "Enter en blanc: zoom al país actiu (×2, després ×3, i a la tercera es reinicia). No compta com a intent.",
-    ],
-    correct: (g) => `Correcte! +${g} punts`,
-    reveal: (name) => `Es revela: ${name} (0 punts)`,
-    tryAgain: "No és correcte. Torna-ho a intentar!",
-    attempts: "Intents",
-    languageLabel: "Idioma",
-    languages: { es: "Castellà", ca: "Català", val: "Valencià", eu: "Basc", gl: "Gallec", oc: "Aranés" },
-  },
-  val: {
-    title: "Joc: Països d'Europa",
-    subtitle: "Escriu el nom del país ressaltat en blau.",
-    points: "Punts",
-    right: "Encerts",
-    wrong: "Errors",
-    pending: "Pendents",
-    placeholder: "Escriu el nom del país",
-    check: "Comprovar",
-    reset: "Reinicia",
-    rules: [
-      "+8 punts si l'encertes a la primera. Cada error resta 2 punts (mínim 0 per país).",
-      "Amb 4 errors es revela el nom i el país queda en roig.",
-      "La intensitat del verd disminuïx amb cada error abans d'encertar.",
-      "Enter buit: zoom al país actiu (×2, després ×3, i a la tercera es reinicia). No compta com a intent.",
-    ],
-    correct: (g) => `Correcte! +${g} punts`,
-    reveal: (name) => `Es revela: ${name} (0 punts)`,
-    tryAgain: "No és correcte. Torna-ho a intentar!",
-    attempts: "Intents",
-    languageLabel: "Idioma",
-    languages: { es: "Castellà", ca: "Català", val: "Valencià", eu: "Euskera", gl: "Gallec", oc: "Aranés" },
-  },
-  eu: {
-    title: "Jokoa: Europako Herrialdeak",
-    subtitle: "Idatzi urdinez nabarmendutako herrialdearen izena.",
-    points: "Puntuak",
-    right: "Zuzenduak",
-    wrong: "Hutsak",
-    pending: "Zain",
-    placeholder: "Idatzi herrialdearen izena",
-    check: "Egiaztatu",
-    reset: "Berrezarri",
-    rules: [
-      "+8 puntu lehen saiakeran asmatuz gero. Akats bakoitzak 2 puntu kendu (gutx. 0 herrialdeko).",
-      "4 akatsekin izena agertzen da eta herrialdea gorriz gelditzen da.",
-      "Berdearen intentsitatea gutxitzen da akats bakoitzean.",
-      "Enter hutsik: zoom herrialde aktibora (×2, gero ×3, eta hirugarrenean berrezarri). Ez da saiakera kontatzen.",
-    ],
-    correct: (g) => `Zuzena! +${g} puntu`,
-    reveal: (name) => `${name} agertzen da (0 puntu)`,
-    tryAgain: "Ez da zuzena. Saiatu berriro!",
-    attempts: "Saiakerak",
-    languageLabel: "Hizkuntza",
-    languages: { es: "Gaztelania", ca: "Katalana", val: "Valencià", eu: "Euskara", gl: "Galegoa", oc: "Aranesa" },
-  },
-  gl: {
-    title: "Xogo: Países de Europa",
-    subtitle: "Escribe o nome do país resaltado en azul.",
-    points: "Puntos",
-    right: "Acertos",
-    wrong: "Erros",
-    pending: "Pendentes",
-    placeholder: "Escribe o nome do país",
-    check: "Comprobar",
-    reset: "Reiniciar",
-    rules: [
-      "+8 puntos se acertas á primeira. Cada erro resta 2 puntos (mín. 0 por país).",
-      "Con 4 erros revélase o nome e o país queda en vermello.",
-      "A intensidade do verde diminúe con cada erro.",
-      "Enter en branco: zoom ao país activo (×2, logo ×3, e á terceira reiníciase). Non conta como intento.",
-    ],
-    correct: (g) => `Correcto! +${g} puntos`,
-    reveal: (name) => `Revélase: ${name} (0 puntos)`,
-    tryAgain: "Non é correcto. Téntao de novo!",
-    attempts: "Intentos",
-    languageLabel: "Lingua",
-    languages: { es: "Castelán", ca: "Catalán", val: "Valenciano", eu: "Éuscaro", gl: "Galego", oc: "Aranés" },
-  },
-  oc: {
-    title: "Jòc: Païses d'Euròpa",
-    subtitle: "Picatz lo nom del país en blau.",
-    points: "Punts",
-    right: "Encèrts",
-    wrong: "Errors",
-    pending: "En espèra",
-    placeholder: "Picatz lo nom del país",
-    check: "Verificar",
-    reset: "Reïnicializar",
-    rules: [
-      "+8 punts se l'ensag es just d'entrada. Cada error leva 2 punts (minim 0 per país).",
-      "Amb 4 errors se revela lo nom e lo país demòra en roge.",
-      "L'intensitat del verd demesís amb cada error.",
-      "Enter vuèit: zoom al país actiu (×2, puèi ×3, e a la tresena se reïnicializa). Compta pas coma ensag.",
-    ],
-    correct: (g) => `Corrècte! +${g} punts`,
-    reveal: (name) => `Se revela: ${name} (0 punts)`,
-    tryAgain: "Es pas corrècte. Tornatz ensajar!",
-    attempts: "Ensages",
-    languageLabel: "Lenga",
-    languages: { es: "Castelhan", ca: "Catalan", val: "Valencian", eu: "Basc", gl: "Galèc", oc: "Aranés" },
-  },
+const STRINGS = {
+  title:     { es: 'Adivina el accidente', ca: "Endevina l'accident", gl: 'Adiviña o accidente', eu: 'Asmatu istripu geografikoa', oc: "Endevina l'accident" },
+  mode:      { es: 'Modo', ca: 'Mode', gl: 'Modo', eu: 'Modua', oc: 'Mòde' },
+  modePlace: { es: 'Adivina el lugar', ca: 'Endevina el lloc', gl: 'Adiviña o lugar', eu: 'Lekuaren bila', oc: 'Endevina lo lòc' },
+  modeName:  { es: 'Adivina el nombre', ca: 'Endevina el nom', gl: 'Adiviña o nome', eu: 'Izenaren bila', oc: 'Endevina lo nom' },
+  promptName:{ es: 'Escribe el nombre del accidente', ca: "Escriu el nom de l'accident", gl: 'Escribe o nome do accidente', eu: 'Idatzi istripuaren izena', oc: "Escriu lo nom de l'accident" },
+
+  hits:      { es: 'Aciertos', ca: 'Encerts', gl: 'Aciertos', eu: 'Asmatzeak', oc: 'Encertes' },
+  fails:     { es: 'Fallos', ca: 'Errades', gl: 'Erros', eu: 'Hutsegiteak', oc: 'Errors' },
+  points:    { es: 'Puntos', ca: 'Punts', gl: 'Puntos', eu: 'Puntuak', oc: 'Punts' },
+  pending:   { es: 'Pendientes', ca: 'Pendents', gl: 'Pendentes', eu: 'Zain', oc: 'En cors' },
+  attempts:  { es: 'Intentos', ca: 'Intents', gl: 'Intentos', eu: 'Saiakerak', oc: 'Ensages' },
+
+  chooseModeTitle: { es: 'Elige modalidad', ca: 'Tria modalitat', gl: 'Escolle modalidade', eu: 'Aukeratu modua', oc: 'Causissètz la modalitat' },
+  chooseModeHint:  { es: 'Puedes cambiar reiniciando la partida.', ca: 'Pots canviar reiniciant la partida.', gl: 'Podes cambiar reiniciando a partida.', eu: 'Aldatu dezakezu partida berrabiaraziz.', oc: 'Podètz cambiar en reiniciant la partida.' },
+
+  check:     { es: 'Comprobar', ca: 'Comprovar', gl: 'Comprobar', eu: 'Egiaztatu', oc: 'Verificar' },
+  playAgain: { es: 'Jugar de nuevo', ca: 'Tornar a jugar', gl: 'Xogar de novo', eu: 'Berriro jokatu', oc: 'Tornar jogar' },
+  copy:      { es: 'Copiar resultado', ca: 'Copiar resultat', gl: 'Copiar resultado', eu: 'Emaitza kopiatu', oc: 'Copiar resultat' },
+  review:    { es: 'Repasar fallados', ca: 'Repasar fallats', gl: 'Repasar fallados', eu: 'Hutsak berrikusi', oc: 'Repassar los mancaments' },
+
+  summary:   { es: 'Resumen de la partida', ca: 'Resum de la partida', gl: 'Resumo da partida', eu: 'Partidaren laburpena', oc: 'Resumit de la partida' },
+  completed: { es: 'Has completado', ca: 'Has completat', gl: 'Completaches', eu: 'Osatu duzu', oc: 'Avètz acabat' },
+  accidents: { es: 'accidentes geográficos', ca: 'accidents geogràfics', gl: 'accidentes xeográficos', eu: 'istripu geografiko', oc: 'accidents geografics' },
+  accuracy:  { es: 'Precisión', ca: 'Precisió', gl: 'Precisión', eu: 'Zehaztasuna', oc: 'Precision' },
+  avgPts:    { es: 'Puntos por accidente', ca: 'Punts per accident', gl: 'Puntos por accidente', eu: 'Puntuak/istripu', oc: 'Punts per accident' },
+  failedAccs:{ es: 'Accidentes fallados', ca: 'Accidents fallats', gl: 'Accidentes fallados', eu: 'Huts egindako istripuak', oc: 'Accidents en errors' },
+  details:   { es: 'Ver detalle de aciertos e intentos', ca: "Veure detall d'encerts i intents", gl: 'Ver detalle de acertos e intentos', eu: 'Xehetasunak (asmateak eta saiakerak)', oc: 'Veire lo detalh' },
+  language:  { es: 'Idioma', ca: 'Idioma', gl: 'Idioma', eu: 'Hizkuntza', oc: 'Lenga' },
+
+  // UI ajustes
+  lineTolerance: { es: 'Precisión líneas', ca: 'Precisió línies', gl: 'Precisión liñas', eu: 'Lerroen zehaztasuna', oc: 'Precision de linhas' },
+  px: { es: 'px', ca: 'px', gl: 'px', eu: 'px', oc: 'px' },
 };
 
-// Country names per language (normalized). Only selected language is accepted.
-// Para brevedad, val (valencià) reutiliza el mismo conjunto que ca.
-const COUNTRY_NAMES = {
-  es: {
-    "Albania": ["albania"],
-    "Andorra": ["andorra"],
-    "Austria": ["austria"],
-    "Belarus": ["bielorrusia", "belarus"],
-    "Belgium": ["belgica", "bélgica"],
-    "Bosnia and Herzegovina": ["bosnia y herzegovina", "bosnia"],
-    "Bulgaria": ["bulgaria"],
-    "Croatia": ["croacia"],
-    "Cyprus": ["chipre"],
-    "Czechia": ["chequia", "republica checa", "república checa"],
-    "Denmark": ["dinamarca"],
-    "Estonia": ["estonia"],
-    "Finland": ["finlandia"],
-    "France": ["francia"],
-    "Germany": ["alemania"],
-    "Greece": ["grecia"],
-    "Hungary": ["hungria", "hungría"],
-    "Iceland": ["islandia"],
-    "Ireland": ["irlanda"],
-    "Italy": ["italia"],
-    "Latvia": ["letonia", "letonía"],
-    "Liechtenstein": ["liechtenstein", "lichtenstein"],
-    "Lithuania": ["lituania"],
-    "Luxembourg": ["luxemburgo"],
-    "Malta": ["malta"],
-    "Moldova": ["moldavia", "moldova"],
-    "Monaco": ["monaco", "mónaco"],
-    "Montenegro": ["montenegro"],
-    "Netherlands": ["paises bajos", "países bajos", "holanda"],
-    "North Macedonia": ["macedonia del norte", "macedonia"],
-    "Norway": ["noruega"],
-    "Poland": ["polonia"],
-    "Portugal": ["portugal"],
-    "Romania": ["rumania", "rumanía"],
-    "Russia": ["rusia"],
-    "SanMarino": ["san marino"],
-    "Serbia": ["serbia"],
-    "Slovakia": ["eslovaquia"],
-    "Slovenia": ["eslovenia"],
-    "Spain": ["espana", "españa"],
-    "Sweden": ["suecia"],
-    "Switzerland": ["suiza"],
-    "Ukraine": ["ucrania"],
-    "United Kingdom": ["reino unido", "gran bretana", "gran bretaña", "uk", "inglaterra"],
-    "Vatican": ["ciudad del vaticano", "vaticano"],
-    "Kosovo": ["kosovo"],
-  },
-  ca: {
-    "Albania": ["albània", "albania"],
-    "Andorra": ["andorra"],
-    "Austria": ["àustria", "austria"],
-    "Belarus": ["bielorússia", "belarús"],
-    "Belgium": ["bèlgica", "belgica"],
-    "Bosnia and Herzegovina": ["bòsnia i hercegovina", "bòsnia"],
-    "Bulgaria": ["bulgària", "bulgaria"],
-    "Croatia": ["croàcia", "croacia"],
-    "Cyprus": ["xipre"],
-    "Czechia": ["txèquia", "republica txeca", "república txeca"],
-    "Denmark": ["dinamarca"],
-    "Estonia": ["estònia", "estonia"],
-    "Finland": ["finlàndia", "finlandia"],
-    "France": ["frança"],
-    "Germany": ["alemanya"],
-    "Greece": ["grècia"],
-    "Hungary": ["hongria"],
-    "Iceland": ["islàndia", "islandia"],
-    "Ireland": ["irlanda"],
-    "Italy": ["itàlia", "italia"],
-    "Latvia": ["letonia"],
-    "Liechtenstein": ["liechtenstein"],
-    "Lithuania": ["lituània"],
-    "Luxembourg": ["luxemburg"],
-    "Malta": ["malta"],
-    "Moldova": ["moldàvia"],
-    "Monaco": ["mònaco", "monaco"],
-    "Montenegro": ["montenegro"],
-    "Netherlands": ["països baixos", "holanda"],
-    "North Macedonia": ["macedònia del nord", "macedònia"],
-    "Norway": ["noruega"],
-    "Poland": ["polònia"],
-    "Portugal": ["portugal"],
-    "Romania": ["romania", "romanía"],
-    "Russia": ["rússia", "russia"],
-    "SanMarino": ["san marino"],
-    "Serbia": ["sèrbia", "serbia"],
-    "Slovakia": ["eslovàquia"],
-    "Slovenia": ["eslovènia"],
-    "Spain": ["espanya"],
-    "Sweden": ["suècia"],
-    "Switzerland": ["suïssa", "suissa"],
-    "Ukraine": ["ucraina"],
-    "United Kingdom": ["regne unit"],
-    "Vatican": ["ciutat del vaticà", "vaticà"],
-    "Kosovo": ["kosovo"],
-  },
-  val: "__SAME_AS_CA__",
-  eu: {
-    "Albania": ["albania"],
-    "Andorra": ["andorra"],
-    "Austria": ["austria"],
-    "Belarus": ["bielorrusia", "belarusia"],
-    "Belgium": ["belgika"],
-    "Bosnia and Herzegovina": ["bosnia-herzegovina", "bosnia"],
-    "Bulgaria": ["bulgaria"],
-    "Croatia": ["kroazia"],
-    "Cyprus": ["zipre"],
-    "Czechia": ["txekia"],
-    "Denmark": ["danimarka"],
-    "Estonia": ["estonia"],
-    "Finland": ["finlandia"],
-    "France": ["frantzia"],
-    "Germany": ["alemania"],
-    "Greece": ["grezia"],
-    "Hungary": ["hungaria"],
-    "Iceland": ["islandia"],
-    "Ireland": ["irlanda"],
-    "Italy": ["italia"],
-    "Latvia": ["letonia"],
-    "Liechtenstein": ["liechtenstein"],
-    "Lithuania": ["lituania"],
-    "Luxembourg": ["luxenburgo"],
-    "Malta": ["malta"],
-    "Moldova": ["moldavia"],
-    "Monaco": ["monako"],
-    "Montenegro": ["montenegro"],
-    "Netherlands": ["herbehereak", "holanda"],
-    "North Macedonia": ["ipar mazidonia", "mazedonia"],
-    "Norway": ["norvegia"],
-    "Poland": ["polonia"],
-    "Portugal": ["portugal"],
-    "Romania": ["errumania"],
-    "Russia": ["errusia"],
-    "SanMarino": ["san marino"],
-    "Serbia": ["serbia"],
-    "Slovakia": ["eslovakia"],
-    "Slovenia": ["eslovenia"],
-    "Spain": ["espainia"],
-    "Sweden": ["suedia"],
-    "Switzerland": ["suitza"],
-    "Ukraine": ["ukraina"],
-    "United Kingdom": ["erresuma batua"],
-    "Vatican": ["vatikanoa"],
-    "Kosovo": ["kosovo"],
-  },
-  gl: {
-    "Albania": ["albania"],
-    "Andorra": ["andorra"],
-    "Austria": ["austria"],
-    "Belarus": ["bielorrusia", "belarus"],
-    "Belgium": ["bélxica", "belxica"],
-    "Bosnia and Herzegovina": ["bosnia e hercegovina", "bosnia"],
-    "Bulgaria": ["bulgaria"],
-    "Croatia": ["croacia"],
-    "Cyprus": ["chipre"],
-    "Czechia": ["chequia", "república checa"],
-    "Denmark": ["dinamarca"],
-    "Estonia": ["estonia"],
-    "Finland": ["finlandia"],
-    "France": ["francia"],
-    "Germany": ["alemania"],
-    "Greece": ["grecia"],
-    "Hungary": ["hungría", "hungria"],
-    "Iceland": ["islandia"],
-    "Ireland": ["irlanda"],
-    "Italy": ["italia"],
-    "Latvia": ["letonia"],
-    "Liechtenstein": ["liechtenstein"],
-    "Lithuania": ["lituania"],
-    "Luxembourg": ["luxemburgo"],
-    "Malta": ["malta"],
-    "Moldova": ["moldavia"],
-    "Monaco": ["mónaco", "monaco"],
-    "Montenegro": ["montenegro"],
-    "Netherlands": ["países baixos", "holanda"],
-    "North Macedonia": ["macedonia do norte", "macedonia"],
-    "Norway": ["noruega"],
-    "Poland": ["polonia"],
-    "Portugal": ["portugal"],
-    "Romania": ["romanía", "romania"],
-    "Russia": ["rusia"],
-    "SanMarino": ["san marino"],
-    "Serbia": ["serbia"],
-    "Slovakia": ["eslovaquia"],
-    "Slovenia": ["eslovenia"],
-    "Spain": ["españa"],
-    "Sweden": ["suecia"],
-    "Switzerland": ["suíza", "suiza"],
-    "Ukraine": ["ucraina"],
-    "United Kingdom": ["reino unido"],
-    "Vatican": ["cidade do vaticano", "vaticano"],
-    "Kosovo": ["kosovo"],
-  },
-  oc: {
-    "Albania": ["albania"],
-    "Andorra": ["andòrra", "andorra"],
-    "Austria": ["àustria"],
-    "Belarus": ["bielorussia", "belarús"],
-    "Belgium": ["belgica"],
-    "Bosnia and Herzegovina": ["bòsnia e ercegovina", "bòsnia"],
-    "Bulgaria": ["bulgaria"],
-    "Croatia": ["croàcia"],
-    "Cyprus": ["chipre"],
-    "Czechia": ["chèquia", "republica chèca"],
-    "Denmark": ["danemarc"],
-    "Estonia": ["estònia"],
-    "Finland": ["finlàndia"],
-    "France": ["frança"],
-    "Germany": ["alemanha", "alemanya"],
-    "Greece": ["grècia"],
-    "Hungary": ["ongria"],
-    "Iceland": ["islàndia"],
-    "Ireland": ["irlanda"],
-    "Italy": ["itàlia"],
-    "Latvia": ["letonia"],
-    "Liechtenstein": ["liechtenstein"],
-    "Lithuania": ["lituània"],
-    "Luxembourg": ["luxemborg"],
-    "Malta": ["malta"],
-    "Moldova": ["moldàvia"],
-    "Monaco": ["mónegue", "monaco"],
-    "Montenegro": ["montenegro"],
-    "Netherlands": ["païses basses", "holanda"],
-    "North Macedonia": ["macedònia del nòrd", "macedònia"],
-    "Norway": ["norvègia"],
-    "Poland": ["polonha"],
-    "Portugal": ["portugal"],
-    "Romania": ["romania"],
-    "Russia": ["russia"],
-    "SanMarino": ["sant marin"],
-    "Serbia": ["serbia"],
-    "Slovakia": ["eslovàquia"],
-    "Slovenia": ["eslovènia"],
-    "Spain": ["espanha"],
-    "Sweden": ["suècia"],
-    "Switzerland": ["soïssa", "suïssa"],
-    "Ukraine": ["ucraina"],
-    "United Kingdom": ["reialme unit"],
-    "Vatican": ["vila del vatican", "vatican"],
-    "Kosovo": ["kosovo"],
-  },
+// i18n de categorías (clave -> traducción)
+const CAT_STRINGS = {
+  linea_geografica: { es: 'línea geográfica', ca: 'línia geogràfica', gl: 'liña xeográfica', eu: 'lerro geografikoa', oc: 'linha geografica' },
+  cordillera: { es: 'cordillera', ca: 'serralada', gl: 'cordilleira', eu: 'mendi-katea', oc: 'cadena montanhosa' },
+  rio: { es: 'río', ca: 'riu', gl: 'río', eu: 'ibaia', oc: 'riu' },
+  canal: { es: 'canal', ca: 'canal', gl: 'canle', eu: 'kanala', oc: 'canal' },
+  estrecho: { es: 'estrecho', ca: 'estret', gl: 'estreito', eu: 'itsasartea', oc: 'estrech' },
+  mar: { es: 'mar', ca: 'mar', gl: 'mar', eu: 'itsasoa', oc: 'mar' },
+  oceano: { es: 'océano', ca: 'oceà', gl: 'océano', eu: 'ozeanoa', oc: 'ocean' },
+  isla: { es: 'isla', ca: 'illa', gl: 'illa', eu: 'uhartea', oc: 'ilha' },
+  desierto: { es: 'desierto', ca: 'desert', gl: 'deserto', eu: 'basamortua', oc: 'desert' },
+  llanura: { es: 'llanura', ca: 'planura', gl: 'chaira', eu: 'ordokia', oc: 'planura' },
+  meseta: { es: 'meseta', ca: 'altiplà', gl: 'chaira alta', eu: 'meseta', oc: 'platèu' },
+  region: { es: 'región', ca: 'regió', gl: 'rexión', eu: 'eskualdea', oc: 'region' },
+  peninsula: { es: 'península', ca: 'península', gl: 'península', eu: 'penintsula', oc: 'peninsula' },
+  bahia: { es: 'bahía', ca: 'badia', gl: 'baía', eu: 'badia', oc: 'baia' },
+  cuenca: { es: 'cuenca', ca: 'conca', gl: 'conca', eu: 'arroila', oc: 'conca' },
+  lago: { es: 'lago', ca: 'llac', gl: 'lago', eu: 'aintzira', oc: 'lac' },
 };
+function tCat(lang, key){ return (CAT_STRINGS[key] && (CAT_STRINGS[key][lang] || CAT_STRINGS[key].es)) || key; }
 
-// Normaliza cadenas para comparar (quita acentos, pasa a minúsculas y recorta espacios)
-export const norm = (s) =>
-  (s || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-function titleCase(s) {
-  return (s || "").split(" ").map((w) => (w[0] ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+function useI18n() {
+  const [lang, setLang] = useState(() => (typeof localStorage !== 'undefined' && localStorage.getItem('lang')) || 'es');
+  const t = (key) => (STRINGS[key] && (STRINGS[key][lang] || STRINGS[key].es)) || String(key);
+  const setLanguage = (code) => { setLang(code); try { localStorage.setItem('lang', code); } catch {} };
+  return { lang, setLanguage, t, LANGS };
 }
 
-function localizedCountryName(englishName, lang) {
-  const dataset = COUNTRY_NAMES[lang] === "__SAME_AS_CA__" ? COUNTRY_NAMES["ca"] : COUNTRY_NAMES[lang];
-  const aliases = dataset?.[englishName];
-  if (aliases && aliases.length) return titleCase(aliases[0]);
-  return englishName; // fallback
+// === Utilidades a nivel módulo (para tests y juego) ===
+function shuffle(a) { const arr = [...a]; for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; } return arr; }
+function pointInPolygon(pt, poly) { const [x, y] = pt; let inside = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; const denom = (yj - yi); const intersect = ((yi > y) !== (yj > y)) && x < (xj - xi) * (y - yi) / (Math.abs(denom) < 1e-9 ? (denom < 0 ? -1e-9 : 1e-9) : denom) + xi; if (intersect) inside = !inside; } return inside; }
+function featureFromLonLatLine(line, color) {
+  const coords = line.map(([lon, lat]) => ol.proj.fromLonLat([lon, lat]));
+  const geom = new ol.geom.LineString(coords);
+  const feat = new ol.Feature(geom);
+  feat.setStyle(new ol.style.Style({ stroke: new ol.style.Stroke({ color, width: 3 }) }));
+  return feat;
 }
-
-// Conjunto de países a considerar en el juego (según aparecen en el topojson)
-const ALLOWED_SET = new Set([
-  "Albania","Andorra","Austria","Belarus","Belgium","Bosnia and Herzegovina","Bulgaria","Croatia","Cyprus","Czechia","Denmark","Estonia","Finland","France","Germany","Greece","Hungary","Iceland","Ireland","Italy","Latvia","Liechtenstein","Lithuania","Luxembourg","Malta","Moldova","Monaco","Montenegro","Netherlands","North Macedonia","Norway","Poland","Portugal","Romania","Russia","SanMarino","Serbia","Slovakia","Slovenia","Spain","Sweden","Switzerland","Ukraine","United Kingdom","Vatican","Kosovo",
-]);
-
-// Zoom levels for specific countries (default is 1 for others)
-const COUNTRY_ZOOM_LEVELS = {
-  "SanMarino": 4,
-  "Vatican": 4,
-  "Liechtenstein": 4,
-  "Andorra": 4,
-  "Malta": 4,
-  "Cyprus": 3,
-  "Monaco": 6,
-  "Luxembourg": 2
-};
-
-function shuffle(arr) {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
+function isHit(item, coordinate3857, map){
+  if (item.type === 'polygon'){
+    const [lon, lat] = ol.proj.toLonLat(coordinate3857);
+    return pointInPolygon([lon, lat], item.polygon);
   }
-  return a;
+  // línea: comprobar proximidad en píxeles
+  const coords = item.line.map(([lon, lat]) => ol.proj.fromLonLat([lon, lat]));
+  const geom = new ol.geom.LineString(coords);
+  const closest = geom.getClosestPoint(coordinate3857);
+  const p1 = map.getPixelFromCoordinate(coordinate3857);
+  const p2 = map.getPixelFromCoordinate(closest);
+  const dx = p1[0]-p2[0], dy = p1[1]-p2[1];
+  const dist = Math.hypot(dx,dy);
+  return dist <= (lineHitPxRef?.current || 10); // tolerancia configurable
+}
+function centroidLonLat(ring){ let x=0,y=0,a=0; for(let i=0;i<ring.length;i++){ const [x1,y1]=ring[i], [x2,y2]=ring[(i+1)%ring.length]; const cross=x1*y2-x2*y1; a+=cross; x+=(x1+x2)*cross; y+=(y1+y2)*cross; } a*=0.5; if (Math.abs(a) < 1e-9){ const s=ring.reduce((acc,[lo,la])=>[acc[0]+lo,acc[1]+la],[0,0]); return [s[0]/ring.length, s[1]/ring.length]; } return [x/(6*a), y/(6*a)]; }
+function featureFromLonLatPolygon(polygon, color) {
+  const needsClose = polygon.length && (polygon[0][0] !== polygon[polygon.length-1][0] || polygon[0][1] !== polygon[polygon.length-1][1]);
+  const closed = needsClose ? [...polygon, polygon[0]] : polygon;
+  const ring = closed.map(([lon, lat]) => ol.proj.fromLonLat([lon, lat]));
+  const poly = new ol.geom.Polygon([ring]);
+  const feat = new ol.Feature(poly);
+  let fillColor;
+  if (color === "#22c55e") fillColor = "rgba(34,197,94,0.25)"; // verde
+  else if (color === "#ef4444") fillColor = "rgba(239,68,68,0.25)"; // rojo
+  else fillColor = `${color}55`;
+  feat.setStyle(new ol.style.Style({ stroke: new ol.style.Stroke({ color, width: 2 }), fill: new ol.style.Fill({ color: fillColor }) }));
+  return feat;
+}
+function scoreFromAttemptsLeft(attempts){ return Math.max(0, Math.min(3, attempts|0)); }
+function maxPointsFor(total){ return Math.max(0, (total|0) * 3); }
+function normalize(s){ return (s||"").toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9\s]/g,'').replace(/\s+/g,' ').trim(); }
+function showTooltipOverlay(map, coordinate3857, title, imgUrl, color = "#111", opts = { autoShow: true, showTitle: true }){
+  if (!map) return null;
+  const { autoShow = true, showTitle = true } = opts || {};
+  const el = document.createElement('div');
+  el.className = 'ol-tooltip-card';
+  el.style.position = 'relative';
+  el.style.pointerEvents = 'auto';
+  el.style.background = 'white';
+  el.style.border = `2px solid ${color}`;
+  el.style.borderRadius = '12px';
+  el.style.boxShadow = '0 10px 25px rgba(0,0,0,0.15)';
+  el.style.padding = '8px';
+  el.style.minWidth = '140px';
+  el.style.maxWidth = '220px';
+  el.style.transition = 'opacity .25s ease';
+  el.style.opacity = autoShow ? '1' : '0';
+
+  if (imgUrl){
+    const img = document.createElement('img');
+    img.src = imgUrl; img.alt = title || 'imagen'; img.style.width='100%'; img.style.height='auto'; img.style.borderRadius='8px'; img.style.display='block';
+    if (showTitle && title) img.style.marginBottom='6px';
+    el.appendChild(img);
+  }
+  if (showTitle && title){
+    const h = document.createElement('div');
+    h.textContent = title;
+    h.style.fontSize = '14px';
+    h.style.fontWeight = '600';
+    h.style.color = '#0f172a';
+    el.appendChild(h);
+  }
+
+  if (autoShow) setTimeout(() => { el.style.opacity = '0'; }, 3000);
+
+  const ov = new ol.Overlay({ element: el, position: coordinate3857, positioning: 'bottom-center', offset: [0, -8], stopEvent: false });
+  map.addOverlay(ov);
+  return ov;
 }
 
-// Exportamos para tests (por idioma)
-export const matchesName = (countryName, userText, lang = "es") => {
-  const fixed = NAME_NORMALIZATION_FIXES[countryName] || countryName;
-  const dataset = COUNTRY_NAMES[lang] === "__SAME_AS_CA__" ? COUNTRY_NAMES["ca"] : COUNTRY_NAMES[lang];
-  const aliases = dataset?.[fixed] || [];
-  const candidate = norm(userText);
-  return aliases.some((a) => norm(a) === candidate);
-};
+export default function App() {
+  useEffect(() => { loadCssOnce(OL_CSS); }, []);
+  const { lang, setLanguage, t, LANGS } = useI18n();
 
-function useOutsideClick(ref, onClickOutside) {
+  // === Datos de juego ===
+  function normCat(raw){
+    const s = (raw||'').toLowerCase();
+    if (s.includes('línea')||s.includes('linea')) return 'linea_geografica';
+    if (s.includes('cordiller')) return 'cordillera';
+    if (s.includes('río')||s.includes('rio')) return 'rio';
+    if (s.includes('canal')) return 'canal';
+    if (s.includes('estrech')) return 'estrecho';
+    if (s.includes('océano')||s.includes('oceano')) return 'oceano';
+    if (s.includes('mar')) return 'mar';
+    if (s.includes('isla')||s.includes('illa')) return 'isla';
+    if (s.includes('desiert')) return 'desierto';
+    if (s.includes('llanur')||s.includes('plana')||s.includes('plains')) return 'llanura';
+    if (s.includes('meseta')||s.includes('altipl')) return 'meseta';
+    if (s.includes('región')||s.includes('region')) return 'region';
+    if (s.includes('peníns')||s.includes('penins')) return 'peninsula';
+    if (s.includes('bah')||s.includes('bay')) return 'bahia';
+    if (s.includes('cuenca')||s.includes('basin')) return 'cuenca';
+    if (s.includes('lago')||s.includes('lake')) return 'lago';
+    return raw||'region';
+  }
+
+  // Geometrías simplificadas (puedes sustituir por tu JSON completo)
+  const allFeatures = useMemo(() => features, []);
+
+  // Alias aceptados por id (para "Adivina el nombre")
+  const ALIASES = useMemo(() => ({
+    equator: ['ecuador', 'paralelo 0', 'parallel 0', 'equator'],
+    tropic_cancer: ['trópico de cáncer', 'tropico de cancer', 'cancer tropic'],
+    tropic_capricorn: ['trópico de capricornio', 'tropico de capricornio', 'capricorn tropic'],
+    andes: ['andes', 'cordillera andes', 'cordillera de los andes'],
+    amazon: ['amazonas', 'rio amazonas', 'amazon river'],
+    orinoco: ['orinoco', 'rio orinoco'],
+    parana: ['paraná', 'parana', 'rio paraná', 'rio parana'],
+    panama_canal: ['canal de panamá', 'panama canal'],
+    magellan: ['estrecho de magallanes', 'magallanes'],
+    caribbean: ['mar caribe', 'caribe'],
+    atlantic_south: ['atlántico', 'atlantico', 'océano atlántico', 'oceano atlantico'],
+    pacific_south: ['pacífico', 'pacifico', 'océano pacífico', 'oceano pacifico'],
+    cuba: ['cuba'],
+    puerto_rico: ['puerto rico'],
+    atacama: ['desierto de atacama', 'atacama'],
+    pampas: ['pampas', 'la pampa'],
+    llanos: ['llanos'],
+    mato_grosso: ['mato grosso'],
+    gran_chaco: ['gran chaco', 'el chaco', 'chaco'],
+    patagonia: ['patagonia'],
+    yucatan: ['península de yucatán', 'peninsula de yucatan', 'yucatán', 'yucatan'],
+    florida: ['península de florida', 'peninsula de florida', 'florida'],
+    hudson_bay: ['bahía de hudson', 'bahia de hudson', 'hudson bay'],
+  }), []);
+
+  // Imagen representativa por accidente (solo polígonos)
+  const IMAGES = {
+    caribbean: "https://upload.wikimedia.org/wikipedia/commons/thumb/1/18/Caribbean_Sea.jpg/320px-Caribbean_Sea.jpg",
+    atlantic_south: "https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/Atlantic_Ocean_-_en.png/400px-Atlantic_Ocean_-_en.png",
+    pacific_south: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/06/Pacific_Ocean_-_en.png/400px-Pacific_Ocean_-_en.png",
+    cuba: "https://upload.wikimedia.org/wikipedia/commons/thumb/5/5e/Cuba_%28satellite_image%29.jpg/320px-Cuba_%28satellite_image%29.jpg",
+    puerto_rico: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9b/Puerto_Rico_Topographic_Map-en.png/320px-Puerto_Rico_Topographic_Map-en.png",
+    atacama: "https://upload.wikimedia.org/wikipedia/commons/thumb/5/5b/Atacama_Desert_Dunes.jpg/320px-Atacama_Desert_Dunes.jpg",
+    pampas: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/74/Argentine_Pampas.jpg/512px-Argentine_Pampas.jpg",
+    llanos: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Llanos_venezuela.jpg/320px-Llanos_venezuela.jpg",
+    mato_grosso: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/39/Mato_Grosso.jpg/320px-Mato_Grosso.jpg",
+    gran_chaco: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/00/Gran_Chaco_region_map.png/320px-Gran_Chaco_region_map.png",
+    patagonia: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9e/Torres_del_Paine%2C_Patagonia.jpg/320px-Torres_del_Paine%2C_Patagonia.jpg",
+    yucatan: "https://upload.wikimedia.org/wikipedia/commons/thumb/5/5a/Yucatan_Peninsula_topographic_map-es.svg/320px-Yucatan_Peninsula_topographic_map-es.svg.png",
+    florida: "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2d/Florida_topographic_map-en.png/320px-Florida_topographic_map-en.png",
+    hudson_bay: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/84/Hudson_Bay_-_en.png/320px-Hudson_Bay_-_en.png",
+  };
+
+  // Estado de juego
+  const [queue, setQueue] = useState(() => shuffle(allFeatures));
+  const [idx, setIdx] = useState(0);
+  const [points, setPoints] = useState(0);
+  const [correct, setCorrect] = useState(0);
+  const [fails, setFails] = useState(0);
+  const [failed, setFailed] = useState([]);
+  const [results, setResults] = useState([]);
+  const [message, setMessage] = useState(null);
+  const [streak, setStreak] = useState(0);
+  const [ended, setEnded] = useState(false);
+  const [attemptsLeft, setAttemptsLeft] = useState(3);
+  const [mode, setMode] = useState(null); // 'place' | 'name'
+  const [guess, setGuess] = useState("");
+  const [lineHitPx, setLineHitPx] = useState(10);
+  const lineHitPxRef = useRef(lineHitPx);
+  useEffect(()=>{ lineHitPxRef.current = lineHitPx; }, [lineHitPx]);
+
+  // Refs para evitar cierres obsoletos
+  const idxRef = useRef(idx);
+  const queueRef = useRef(queue);
+  const attemptsRef = useRef(attemptsLeft);
+  const endedRef = useRef(ended);
+  const modeRef = useRef(mode);
+  useEffect(() => { idxRef.current = idx; }, [idx]);
+  useEffect(() => { queueRef.current = queue; }, [queue]);
+  useEffect(() => { attemptsRef.current = attemptsLeft; }, [attemptsLeft]);
+  useEffect(() => { endedRef.current = ended; }, [ended]);
+  useEffect(() => { modeRef.current = mode; }, [mode]);
+
+  // Mapa y overlays
+  const mapEl = useRef(null);
+  const polyLayerRef = useRef(null);
+  const mapRef = useRef(null);
+  const overlaysRef = useRef([]); // overlays de polígonos coloreados
+  const neutralRef = useRef(null); // feature neutral del objetivo actual (solo modo "name")
+  const neutralOverlayRef = useRef(null);
+
   useEffect(() => {
-    function handle(e) {
-      if (ref.current && !ref.current.contains(e.target)) onClickOutside?.();
+    (async () => {
+      await loadScriptOnce(OL_JS);
+      const physicalLayer = new ol.layer.Tile({
+        source: new ol.source.XYZ({ url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Physical_Map/MapServer/tile/{z}/{y}/{x}", attributions: "© Esri, USGS, NOAA" })
+      });
+      const polySource = new ol.source.Vector();
+      const polyLayer = new ol.layer.Vector({ source: polySource });
+      const map = new ol.Map({ target: mapEl.current, layers: [physicalLayer, polyLayer], view: new ol.View({ center: ol.proj.fromLonLat([-60, -15]), zoom: 4 }) });
+      mapRef.current = map;
+
+      // Hover: mostrar tooltip del polígono bajo el puntero
+      map.on('pointermove', (evt) => {
+        const feature = map.forEachFeatureAtPixel(evt.pixel, f => f);
+        overlaysRef.current.forEach((ov) => { const el = ov && ov.getElement && ov.getElement(); if (el) el.style.opacity = '0'; });
+        if (feature && feature.get && feature.get('overlay')) {
+          const ov = feature.get('overlay'); const el = ov.getElement && ov.getElement(); if (el) el.style.opacity = '1';
+        }
+      });
+
+      // Click solo en modo "place"
+      map.on("click", (evt) => {
+        if (endedRef.current) return;
+        if (modeRef.current !== 'place') return;
+        const current = queueRef.current[idxRef.current];
+        if (!current) return;
+
+        const hit = isHit(current, evt.coordinate, map);
+        if (hit) {
+          const add = scoreFromAttemptsLeft(attemptsRef.current);
+          const attemptsUsed = 4 - attemptsRef.current;
+          setPoints((p) => p + add);
+          setCorrect((c) => c + 1);
+          setStreak((t) => t + 1);
+          setResults((r) => [...r, { id: current.id, name: current.name, category: current.category, attempts: attemptsUsed, points: add, success: true }]);
+
+          // Dibujar éxito (verde)
+          const src = polyLayerRef.current.getSource();
+          let feat;
+          if (current.type === 'polygon') {
+            feat = featureFromLonLatPolygon(current.polygon, "#22c55e");
+          } else {
+            feat = featureFromLonLatLine(current.line, "#22c55e");
+          }
+          feat.setId(current.id); feat.set('title', current.name); feat.set('img', IMAGES[current.id] || null);
+          src.addFeature(feat);
+
+          // Tooltip (sin foto si es línea)
+          const cLL = current.type === 'polygon' ? centroidLonLat(current.polygon) : current.line[Math.floor(current.line.length/2)];
+          const img = IMAGES[current.id] || null;
+          const ov = showTooltipOverlay(mapRef.current, ol.proj.fromLonLat(cLL), current.name, img, "#22c55e", { autoShow: true, showTitle: true && !!img });
+          if (ov) { feat.set('overlay', ov); overlaysRef.current.push(ov); }
+
+          clearNeutral();
+          next();
+        } else {
+          const left = Math.max(0, attemptsRef.current - 1);
+          setAttemptsLeft(left);
+          setStreak(0);
+          if (left <= 0) {
+            const current = queueRef.current[idxRef.current];
+            setFails((f) => f + 1);
+            setFailed((arr) => (arr.find((x) => x.id === current.id) ? arr : [...arr, current]));
+            setResults((r) => [...r, { id: current.id, name: current.name, category: current.category, attempts: 3, points: 0, success: false }]);
+
+            // Dibujar fallo (rojo)
+            const src = polyLayerRef.current.getSource();
+            let feat;
+            if (current.type === 'polygon') {
+              feat = featureFromLonLatPolygon(current.polygon, "#ef4444");
+            } else {
+              feat = featureFromLonLatLine(current.line, "#ef4444");
+            }
+            feat.setId(current.id); feat.set('title', current.name); feat.set('img', IMAGES[current.id] || null);
+            src.addFeature(feat);
+
+            const cLL = current.type === 'polygon' ? centroidLonLat(current.polygon) : current.line[Math.floor(current.line.length/2)];
+            const img = IMAGES[current.id] || null;
+            const ov = showTooltipOverlay(mapRef.current, ol.proj.fromLonLat(cLL), current.name, img, "#ef4444", { autoShow: true, showTitle: true && !!img });
+            if (ov) { feat.set('overlay', ov); overlaysRef.current.push(ov); }
+            clearNeutral();
+            next();
+          }
+        }
+      });
+
+      polyLayerRef.current = polyLayer;
+    })();
+  }, []);
+
+  // Cuando el usuario selecciona modo
+  function startMode(m) {
+    if (!m) return;
+    setMode(m);
+    setAttemptsLeft(3);
+    setIdx(0);
+    setEnded(false);
+    setPoints(0); setCorrect(0); setFails(0); setFailed([]); setResults([]);
+    // Mostrar el polígono/linea neutral si es modo nombre
+    setTimeout(() => { if (m === 'name') showNeutralForCurrent(); }, 0);
+  }
+
+  // Mostrar neutral (solo objetivo actual, modo "name")
+  function showNeutralForCurrent() {
+    try {
+      const cur = queueRef.current[idxRef.current]; if (!cur) return;
+      const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource(); if (!src) return;
+      clearNeutral();
+      let feat, geom;
+      if (cur.type === 'polygon') {
+        const srcRing = cur.polygon;
+        const needsClose = srcRing.length && (srcRing[0][0] !== srcRing[srcRing.length-1][0] || srcRing[0][1] !== srcRing[srcRing.length-1][1]);
+        const closed = needsClose ? [...srcRing, srcRing[0]] : srcRing;
+        const ring = closed.map(([lon, lat]) => ol.proj.fromLonLat([lon, lat]));
+        geom = new ol.geom.Polygon([ring]);
+        feat = new ol.Feature(geom);
+        feat.setStyle(new ol.style.Style({ stroke: new ol.style.Stroke({ color: '#0284c7', width: 2, lineDash: [6,4] }), fill: new ol.style.Fill({ color: 'rgba(2,132,199,0.12)' }) }));
+      } else {
+        const coords = cur.line.map(([lon, lat]) => ol.proj.fromLonLat([lon, lat]));
+        geom = new ol.geom.LineString(coords);
+        feat = new ol.Feature(geom);
+        feat.setStyle(new ol.style.Style({ stroke: new ol.style.Stroke({ color: '#0284c7', width: 3, lineDash: [6,4] }) }));
+      }
+      feat.set('title', cur.name); feat.set('img', IMAGES[cur.id] || null);
+      src.addFeature(feat);
+      neutralRef.current = feat;
+      try { const view = mapRef.current && mapRef.current.getView && mapRef.current.getView(); if (view && geom.getExtent) view.fit(geom.getExtent(), { padding: [60, 60, 60, 60], duration: 500, maxZoom: 6 }); } catch {}
+      const img = IMAGES[cur.id] || null;
+      if (img) {
+        const cLL = cur.type === 'polygon' ? centroidLonLat(cur.polygon) : cur.line[Math.floor(cur.line.length/2)];
+        const ov = showTooltipOverlay(mapRef.current, ol.proj.fromLonLat(cLL), '', img, '#0284c7', { autoShow: true, showTitle: false });
+        neutralOverlayRef.current = ov;
+        if (ov) { feat.set('overlay', ov); overlaysRef.current.push(ov); }
+      }
+    } catch (e) { /* noop */ }
+  }
+
+  function clearNeutral() {
+    try {
+      const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource();
+      if (neutralRef.current && src && src.removeFeature) { src.removeFeature(neutralRef.current); neutralRef.current = null; }
+      if (neutralOverlayRef.current) {
+        const el = neutralOverlayRef.current.getElement && neutralOverlayRef.current.getElement(); if (el) el.style.opacity = '0';
+        overlaysRef.current = overlaysRef.current.filter((ov) => ov !== neutralOverlayRef.current);
+        neutralOverlayRef.current = null;
+      }
+    } catch {}
+  }
+
+  function next() {
+    setGuess("");
+    setAttemptsLeft(3);
+    setIdx((i) => (i + 1 >= queueRef.current.length ? (setEnded(true), i) : i + 1));
+    setTimeout(() => { if (!endedRef.current && modeRef.current === 'name') showNeutralForCurrent(); }, 0);
+  }
+
+  // Reiniciar partida completa (volver a elegir modo)
+  function resetGame() {
+    setMode(null);
+    setQueue(shuffle(allFeatures));
+    setIdx(0);
+    setPoints(0);
+    setCorrect(0);
+    setFails(0);
+    setFailed([]);
+    setResults([]);
+    setStreak(0);
+    setEnded(false);
+    setAttemptsLeft(3);
+    setGuess("");
+    clearNeutral();
+    try { const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource(); if (src && src.clear) src.clear(); } catch (e) { console.warn("Error clearing source", e && e.message); }
+  }
+
+  // Modo repaso (mantiene modo actual)
+  function reviewFailed() {
+    if (!failed.length) return;
+    setQueue(shuffle(failed));
+    setIdx(0);
+    setAttemptsLeft(3);
+    setEnded(false);
+    setPoints(0); setCorrect(0); setFails(0); setFailed([]); setResults([]);
+    clearNeutral();
+    try { const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource(); if (src && src.clear) src.clear(); } catch (e) { console.warn("Error clearing source", e && e.message); }
+    setTimeout(() => { if (modeRef.current === 'name') showNeutralForCurrent(); }, 0);
+  }
+
+  const pending = Math.max(0, queue.length - idx - (ended ? 0 : 1));
+  const total = queue.length;
+  const maxPtsVal = maxPointsFor(total);
+  const accuracy = total ? Math.round((correct / total) * 100) : 0;
+  const avgPts = total ? (points / total).toFixed(2) : "0.00";
+  const current = queue[idx];
+
+  // === Lógica de "Adivina el nombre" ===
+  function checkNameGuess(){
+    if (!current) return;
+    const norm = normalize(guess);
+    const accepted = new Set([normalize(current.name), ...((ALIASES[current.id]||[]).map(normalize))]);
+    if (accepted.has(norm)) {
+      const add = scoreFromAttemptsLeft(attemptsRef.current);
+      const attemptsUsed = 4 - attemptsRef.current;
+      setPoints((p) => p + add);
+      setCorrect((c) => c + 1);
+      setStreak((t) => t + 1);
+      setResults((r) => [...r, { id: current.id, name: current.name, attempts: attemptsUsed, points: add, success: true }]);
+      // añadir geometría verde y tooltip
+      const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource();
+      let feat;
+      if (current.type === 'polygon') {
+        feat = featureFromLonLatPolygon(current.polygon, "#22c55e");
+      } else {
+        feat = featureFromLonLatLine(current.line, "#22c55e");
+      }
+      feat.setId(current.id); feat.set('title', current.name); feat.set('img', IMAGES[current.id] || null);
+      if (src && src.addFeature) src.addFeature(feat);
+      const centerLL = current.type === 'polygon' ? centroidLonLat(current.polygon) : current.line[Math.floor(current.line.length/2)];
+      const ov = showTooltipOverlay(mapRef.current, ol.proj.fromLonLat(centerLL), current.name, IMAGES[current.id] || null, "#22c55e", { autoShow: true, showTitle: !!IMAGES[current.id] });
+      if (ov) { feat.set('overlay', ov); overlaysRef.current.push(ov); }
+      clearNeutral();
+      next();
+    } else {
+      const left = Math.max(0, attemptsRef.current - 1);
+      setAttemptsLeft(left);
+      setStreak(0);
+      if (left <= 0) {
+        setFails((f) => f + 1);
+        setFailed((arr) => (arr.find((x) => x.id === current.id) ? arr : [...arr, current]));
+        setResults((r) => [...r, { id: current.id, name: current.name, attempts: 3, points: 0, success: false }]);
+        const src = polyLayerRef.current && polyLayerRef.current.getSource && polyLayerRef.current.getSource();
+        let feat;
+        if (current.type === 'polygon') {
+          feat = featureFromLonLatPolygon(current.polygon, "#ef4444");
+        } else {
+          feat = featureFromLonLatLine(current.line, "#ef4444");
+        }
+        feat.setId(current.id); feat.set('title', current.name); feat.set('img', IMAGES[current.id] || null);
+        if (src && src.addFeature) src.addFeature(feat);
+        const centerLL = current.type === 'polygon' ? centroidLonLat(current.polygon) : current.line[Math.floor(current.line.length/2)];
+        const ov = showTooltipOverlay(mapRef.current, ol.proj.fromLonLat(centerLL), current.name, IMAGES[current.id] || null, "#ef4444", { autoShow: true, showTitle: !!IMAGES[current.id] });
+        if (ov) { feat.set('overlay', ov); overlaysRef.current.push(ov); }
+        clearNeutral();
+        next();
+      }
     }
-    document.addEventListener("mousedown", handle);
-    return () => document.removeEventListener("mousedown", handle);
-  }, [ref, onClickOutside]);
-}
+  }
 
-function LanguageSelect({ lang, setLang }) {
-  const wrapRef = useRef(null);
-  const [open, setOpen] = useState(false);
-  useOutsideClick(wrapRef, () => setOpen(false));
-
-  const current = LANGS.find((l) => l.code === lang) || LANGS[0];
-  const renderLabel = (code, curLang) => UI[curLang]?.languages?.[code] || code;
+  function handleGuessKey(e){ if (e.key === 'Enter') checkNameGuess(); }
 
   return (
-    <div className="relative" ref={wrapRef}>
-      <label className="text-xs text-slate-500 block mb-1">{UI[lang].languageLabel}</label>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-2xl border shadow-sm hover:bg-slate-50"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-      >
-        <span className="flex items-center gap-2">
-          <img src={current.flag} alt="flag" className="w-5 h-5 rounded-sm" />
-          <span>{renderLabel(current.code, lang)}</span>
-        </span>
-        <svg width="16" height="16" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"></path></svg>
-      </button>
-      {open && (
-        <ul role="listbox" tabIndex={-1} className="absolute z-10 mt-1 w-full bg-white border rounded-2xl shadow">
-          {LANGS.map((l) => (
-            <li
-              key={l.code}
-              role="option"
-              aria-selected={lang===l.code}
-              onClick={() => { setLang(l.code); setOpen(false); }}
-              className={`flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-slate-50 ${lang===l.code?"bg-sky-50":""}`}
-            >
-              <img src={l.flag} alt="flag" className="w-5 h-5 rounded-sm" />
-              <span>{renderLabel(l.code, lang)}</span>
-            </li>
-          ))}
-        </ul>
+    <div className="w-full h-screen bg-sky-100 text-slate-800">
+      {/* HUD superior */}
+      <div className="absolute top-3 left-3 right-3 mx-auto max-w-5xl z-10">
+        <div className="bg-white/90 p-4 rounded-2xl shadow flex flex-col gap-2">
+          <div className="flex justify-between items-start gap-4">
+            <div>
+              <h1 className="text-xl font-semibold">🌎 {t('title')}</h1>
+              <div className="text-xs text-slate-500">{t('mode')}: {mode === 'place' ? t('modePlace') : mode === 'name' ? t('modeName') : '–'}</div>
+              <div>{ended ? "Juego terminado" : (mode === 'place' ? (current ? `${tCat(lang, normCat(current.category))} • ${current.name}` : '') : (current ? `${tCat(lang, normCat(current.category))}` : ''))}</div>
+            </div>
+            <div className="text-sm space-x-4 whitespace-nowrap">
+              {/* Selector de idioma */}
+              <label className="mr-1 text-xs text-slate-500">{t('language')}:</label>
+              <select className="px-2 py-1 border rounded" value={lang} onChange={(e)=>setLanguage(e.target.value)}>
+                {LANGS.map(l => <option key={l.code} value={l.code}>{l.label}</option>)}
+              </select>
+              <label className="ml-3 mr-1 text-xs text-slate-500">{t('lineTolerance')}:</label>
+              <input type="range" min={6} max={20} value={lineHitPx} onChange={(e)=>setLineHitPx(parseInt(e.target.value,10)||10)} title={`${t('lineTolerance')}: ${lineHitPx}${t('px')}`} />
+              <span>✅ {t('hits')}: {correct}</span>
+              <span>❌ {t('fails')}: {fails}</span> <span>⭐ {t('points')}: {points}</span>
+              <span>🗺️ {t('pending')}: {pending}</span>
+              <span>❤️ {t('attempts')}: {attemptsLeft}</span>
+            </div>
+          </div>
+
+          {/* Input solo en modo "Adivina el nombre" */}
+          {mode === 'name' && !ended && (
+            <div className="flex gap-2 items-center">
+              <input className="flex-1 px-3 py-2 rounded-lg border border-slate-300" placeholder={`${t('promptName')}...`} value={guess} onChange={(e)=>setGuess(e.target.value)} onKeyDown={handleGuessKey} aria-label={t('promptName')} />
+              <button className="px-3 py-2 rounded-lg bg-emerald-600 text-white hover:opacity-90" onClick={checkNameGuess}>{t('check')}</button>
+            </div>
+          )}
+
+          {message && <div className="text-sm p-2 bg-slate-100 border rounded">{message}</div>}
+        </div>
+      </div>
+
+      {/* Mapa */}
+      <div ref={mapEl} className="w-full h-full" />
+
+      {/* Selector de modo al inicio */}
+      {mode === null && (
+        <div className="absolute inset-0 z-20 grid place-items-center bg-black/40">
+          <div className="bg-white rounded-3xl shadow-2xl w-[92%] max-w-xl p-6 sm:p-8 text-center">
+            <h2 className="text-2xl font-bold mb-2">{t('chooseModeTitle')}</h2>
+            <p className="text-slate-600 mb-6">{t('chooseModeHint')}</p>
+            <div className="flex flex-wrap justify-center gap-3">
+              <button className="px-4 py-3 rounded-xl bg-sky-600 text-white hover:opacity-90" onClick={()=>startMode('place')}>{t('modePlace')}</button>
+              <button className="px-4 py-3 rounded-xl bg-emerald-600 text-white hover:opacity-90" onClick={()=>startMode('name')}>{t('modeName')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Card de resumen final */}
+      {ended && (
+        <div className="absolute inset-0 z-20 grid place-items-center bg-black/40">
+          <div className="bg-white rounded-3xl shadow-2xl w-[92%] max-w-xl p-6 sm:p-8 text-center">
+            <h2 className="text-3xl font-extrabold mb-2">{t('summary')}</h2>
+            <p className="text-slate-600 mb-6">{t('completed')} {total} {t('accidents')}.</p>
+            <div className="grid grid-cols-2 gap-3 text-left mb-6">
+              <div className="p-3 rounded-xl bg-slate-50 border"><div className="text-xs uppercase text-slate-500">{t('points')}</div><div className="text-2xl font-bold">{points}/{maxPtsVal}</div></div>
+              <div className="p-3 rounded-xl bg-slate-50 border"><div className="text-xs uppercase text-slate-500">{t('hits')}</div><div className="text-2xl font-bold">{correct} / {total}</div></div>
+              <div className="p-3 rounded-xl bg-slate-50 border"><div className="text-xs uppercase text-slate-500">{t('fails')}</div><div className="text-2xl font-bold">{fails}</div></div>
+              <div className="p-3 rounded-xl bg-slate-50 border"><div className="text-xs uppercase text-slate-500">{t('accuracy')}</div><div className="text-2xl font-bold">{accuracy}%</div></div>
+              <div className="p-3 rounded-xl bg-slate-50 border col-span-2"><div className="text-xs uppercase text-slate-500">{t('avgPts')}</div><div className="text-2xl font-bold">{avgPts}</div></div>
+            </div>
+
+            {fails > 0 && (
+              <div className="text-left mb-6">
+                <div className="text-xs uppercase text-slate-500 mb-2">{t('failedAccs')}</div>
+                <ul className="max-h-40 overflow-auto pr-2 space-y-1">
+                  {failed.map((f) => (
+                    <li key={f.id} className="flex items-center gap-2 text-slate-700">
+                      <span className="inline-block w-2.5 h-2.5 rounded-full bg-red-500/80" />
+                      <span>{f.name}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {results.length > 0 && (
+              <details className="text-left mb-6">
+                <summary className="cursor-pointer select-none text-slate-700 hover:underline">{t('details')}</summary>
+                <ul className="mt-3 space-y-1 max-h-48 overflow-auto pr-2">
+                  {results.map((r, i) => (
+                    <li key={`${r.id}-${i}`} className="flex items-center justify-between gap-2 text-sm">
+                      <span className="flex items-center gap-2">
+                        <span className={`inline-block w-2.5 h-2.5 rounded-full ${r.success ? 'bg-emerald-500/80' : 'bg-red-500/80'}`} />
+                        <span>{r.name}</span>
+                      </span>
+                      <span className="text-slate-600">
+                        {r.success ? '✅' : '❌'} {r.attempts} {r.attempts === 1 ? 'intento' : 'intentos'} → +{r.points}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+
+            <div className="flex flex-wrap justify-center gap-3">
+              <button className="px-4 py-2 rounded-xl bg-sky-600 text-white hover:opacity-90" onClick={resetGame}>{t('playAgain')}</button>
+              <button className="px-4 py-2 rounded-xl bg-slate-700 text-white hover:opacity-90" onClick={() => navigator.clipboard && navigator.clipboard.writeText && navigator.clipboard.writeText(`Puntos: ${points}, Aciertos: ${correct}/${total}, Fallos: ${fails}, Precisión: ${accuracy}%`)}>{t('copy')}</button>
+              <button className="px-4 py-2 rounded-xl bg-rose-600 text-white hover:opacity-90 disabled:opacity-50" onClick={reviewFailed} disabled={!failed.length}>{t('review')} ({failed.length})</button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
 }
 
-export default function App() {
-  const mapRef = useRef(null);
-  const [countries, setCountries] = useState([]); // {id, name, fixedName, centroid}
-  const [order, setOrder] = useState([]); // índices de countries
-  const [idx, setIdx] = useState(0); // índice actual en order
-  const [errors, setErrors] = useState(0); // errores del país actual (0..4)
-  const [input, setInput] = useState("");
-  const [score, setScore] = useState(0);
-  const [correctCount, setCorrectCount] = useState(0);
-  const [wrongCount, setWrongCount] = useState(0);
-  const [hovered, setHovered] = useState(null); // país con hover
-  const [autoTooltipName, setAutoTooltipName] = useState(null); // tooltip auto 5s tras acierto/error
-  const [statusByName, setStatusByName] = useState({}); // nombre fijo -> {state:'pending'|'ok'|'fail', errors}
-  const [message, setMessage] = useState("");
-  const [mapZoom, setMapZoom] = useState(1);
-  const [mapCenter, setMapCenter] = useState([15, 50]);
-  const [mapSize, setMapSize] = useState({ w: 0, h: 0 });
-  const [lang, setLang] = useState(() => {
-    const n = (typeof navigator !== "undefined" && navigator.language) ? navigator.language.toLowerCase() : "es";
-    if (n.includes("valenc")) return "val";
-    if (n.startsWith("ca")) return "ca";
-    if (n.startsWith("eu")) return "eu";
-    if (n.startsWith("gl")) return "gl";
-    if (n.startsWith("oc")) return "oc";
-    return "es";
-  });
+// === Tests rápidos en consola ===
+(function tests(){
+  try {
+    // Score mapping
+    console.assert(scoreFromAttemptsLeft(3) === 3, "1er intento debe dar 3 puntos");
+    console.assert(scoreFromAttemptsLeft(2) === 2, "2º intento debe dar 2 puntos");
+    console.assert(scoreFromAttemptsLeft(1) === 1, "3er intento debe dar 1 punto");
+    console.assert(scoreFromAttemptsLeft(0) === 0, "0 intentos restantes => 0 puntos");
 
-  // ResizeObserver para ajustar el mapa al card
-  useEffect(() => {
-    if (!mapRef.current) return;
-    const el = mapRef.current;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const cr = entry.contentRect;
-        setMapSize({ w: Math.max(100, cr.width), h: Math.max(200, cr.height) });
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect(); // limpieza
-  }, []);
+    // PIP básico
+    const square = [[0,0],[1,0],[1,1],[0,1]];
+    console.assert(pointInPolygon([0.5,0.5], square) === true, "PIP interior debe ser true");
+    console.assert(pointInPolygon([1.5,0.5], square) === false, "PIP exterior debe ser false");
 
-  // Carga y preparación de países desde el TopoJSON
-  useEffect(() => {
-    fetch(EUROPE_TOPO)
-      .then((r) => r.json())
-      .then((topo) => {
-        const objects = topo.objects[Object.keys(topo.objects)[0]]; // primer objeto
-        const fc = topojsonFeature(topo, objects);
-        const list = fc.features
-          .filter((f) => f.geometry && f.geometry.coordinates && f.geometry.coordinates.length > 0)
-          .map((f) => {
-            let name = f.properties?.NAME || f.properties?.name || f.properties?.ADMIN || "";
-            if (NAME_NORMALIZATION_FIXES[name]) name = NAME_NORMALIZATION_FIXES[name];
-            const centroid = geoCentroid(f.geometry);
-            return { id: f.id || name, name, fixedName: name, centroid };
-          })
-          .filter((c) => ALLOWED_SET.has(c.fixedName));
+    // Centroid simple
+    const c = centroidLonLat(square);
+    console.assert(Math.abs(c[0]-0.5)<1e-6 && Math.abs(c[1]-0.5)<1e-6, "centroid cuadrado (0.5,0.5)");
 
-        const initialOrder = shuffle(list.map((_, i) => i));
-        const status = Object.fromEntries(list.map((c) => [c.fixedName, { state: "pending", errors: 0 }]));
-        setCountries(list);
-        setOrder(initialOrder);
-        setStatusByName(status);
-      });
-  }, []);
+    // Normalización de nombres
+    console.assert(normalize("Selvá Amazónica!!") === "selva amazonica", "normalización acentos/puntuación");
 
-  // Pequeños tests (no rompen la UI)
-  useEffect(() => {
+    // isHit en líneas: distancia 0 siempre acierta (con tolerancia 10 por defecto)
+    const fakeMap = { getPixelFromCoordinate: () => [100,100] };
+    const lineItem = { type:'line', line: [[0,0],[1,1]] };
+    const coord = [0,0];
+    // Monkey-patch de ol.proj para esta aserción aislada
+    const _to = ol.proj.toLonLat; const _from = ol.proj.fromLonLat;
     try {
-      console.assert(norm("  España  ") === "espana", "norm elimina acentos/espacios");
-      console.assert(matchesName("Spain", "España", "es") === true, "alias ES→EN (es)");
-      console.assert(matchesName("Germany", "alemanya", "ca") === true, "alias DE (ca)");
-      console.assert(matchesName("France", "frantzia", "eu") === true, "alias FR (eu)");
-      console.assert(matchesName("Spain", "españa", "gl") === true, "alias ES (gl)");
-      // Comprobación de normalizaciones de nombre EN
-      console.assert(matchesName("Holy See", "vaticano", "es") === true, "normalize Holy See→Vatican");
-      console.assert(matchesName("San Marino", "san marino", "es") === true, "normalize San Marino→SanMarino");
-      // Puntuación esperada: 8,6,4,2,0 por 0..4 errores
-      const scoreByErrors = (e) => Math.max(8 - 2 * e, 0);
-      console.assert(scoreByErrors(0) === 8, "score 0e");
-      console.assert(scoreByErrors(1) === 6, "score 1e");
-      console.assert(scoreByErrors(2) === 4, "score 2e");
-      console.assert(scoreByErrors(3) === 2, "score 3e");
-      console.assert(scoreByErrors(4) === 0, "score 4e");
-    } catch (e) {}
-  }, []);
-
-  const current = useMemo(() => {
-    if (!countries.length || idx >= order.length) return null;
-    return countries[order[idx]];
-  }, [countries, order, idx]);
-
-  // Auto-zoom when current country changes
-  useEffect(() => {
-    if (!current) return;
-    const zoomLevel = COUNTRY_ZOOM_LEVELS[current.fixedName] || 1;
-    setMapZoom(zoomLevel);
-    if (zoomLevel > 1 && current.centroid && Array.isArray(current.centroid)) {
-      setMapCenter(current.centroid);
-    } else {
-      setMapCenter([15, 50]);
-    }
-  }, [current]);
-
-  const pendingCount = useMemo(
-    () => Object.values(statusByName).filter((s) => s.state === "pending").length,
-    [statusByName]
-  );
-
-  // Escala dinámica del mapa según el tamaño del card
-  const baseW = 1000, baseH = 650, baseScale = 900;
-  const scaleFactor = useMemo(() => {
-    if (!mapSize.w || !mapSize.h) return 1;
-    return Math.min(mapSize.w / baseW, mapSize.h / baseH);
-  }, [mapSize]);
-  const projectionScale = Math.max(300, baseScale * scaleFactor);
-
-  const matches = (countryName, text) => matchesName(countryName, text, lang);
-
-  const onSubmit = (e) => {
-    e.preventDefault();
-    if (!current) return;
-
-    // Enter en blanco: zoom → zoom → reset (no cuenta como intento)
-    if (norm(input) === "") {
-      const countryDefaultZoom = COUNTRY_ZOOM_LEVELS[current.fixedName] || 1;
-      const nextZoom = mapZoom === countryDefaultZoom ? countryDefaultZoom + 1 : mapZoom === countryDefaultZoom + 1 ? countryDefaultZoom + 2 : countryDefaultZoom;
-      if (current.centroid && Array.isArray(current.centroid)) {
-        setMapCenter(nextZoom === countryDefaultZoom ? (countryDefaultZoom > 1 ? current.centroid : [15, 50]) : current.centroid);
-      }
-      setMapZoom(nextZoom);
-      return; // no cuenta como intento
+      ol.proj.toLonLat = (xy)=>xy; ol.proj.fromLonLat = (xy)=>xy;
+      console.assert(isHit(lineItem, coord, fakeMap) === true, "isHit(line): click exacto debe acertar");
+    } finally {
+      ol.proj.toLonLat = _to; ol.proj.fromLonLat = _from;
     }
 
-    if (matches(current.fixedName, input)) {
-      const gained = Math.max(8 - 2 * errors, 0);
-      setScore((s) => s + gained);
-      setCorrectCount((c) => c + 1);
-      setStatusByName((m) => ({ ...m, [current.fixedName]: { state: "ok", errors } }));
-      setMessage(UI[lang].correct(gained));
-      setAutoTooltipName(current.fixedName);
-      setTimeout(() => setAutoTooltipName(null), 5000);
-      setInput("");
-      setErrors(0);
-      setIdx((i) => i + 1);
-    } else {
-      const newErrors = errors + 1;
-      setErrors(newErrors);
-      if (newErrors >= 4) {
-        setWrongCount((w) => w + 1);
-        setStatusByName((m) => ({ ...m, [current.fixedName]: { state: "fail", errors: newErrors } }));
-        setMessage(UI[lang].reveal(current.fixedName));
-        setAutoTooltipName(current.fixedName);
-        setTimeout(() => setAutoTooltipName(null), 5000);
-        setInput("");
-        setErrors(0);
-        setIdx((i) => i + 1);
-      } else {
-        setInput("");
-        setMessage(UI[lang].tryAgain);
-      }
-    }
-  };
-
-  const restart = () => {
-    const orderNew = shuffle(countries.map((_, i) => i));
-    setOrder(orderNew);
-    setIdx(0);
-    setErrors(0);
-    setInput("");
-    setScore(0);
-    setCorrectCount(0);
-    setWrongCount(0);
-    const status = Object.fromEntries(countries.map((c) => [c.fixedName, { state: "pending", errors: 0 }]));
-    setStatusByName(status);
-    setMessage("");
-    setMapZoom(1);
-    setMapCenter([15, 50]);
-  };
-
-  const countryFill = (name) => {
-    const st = statusByName[name];
-    if (!st) return COLORS.base;
-    if (st.state === "pending") return COLORS.base;
-    if (st.state === "fail") return COLORS.failed;
-    const idx = Math.min(st.errors, COLORS.correct.length - 1);
-    return COLORS.correct[idx];
-  };
-
-  const isHighlighted = (name) => current && current.fixedName === name;
-
-  return (
-    <div className="min-h-screen bg-white text-slate-900 p-4">
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Columna izquierda: 25% ancho */}
-        <aside className="md:col-span-1 flex flex-col gap-4">
-          {/* Selector de idioma (select custom) */}
-          <LanguageSelect lang={lang} setLang={setLang} />
-
-          <div>
-            <h1 className="text-2xl font-bold">{UI[lang].title}</h1>
-            <p className="text-sm text-slate-600">{UI[lang].subtitle}</p>
-          </div>
-
-          {/* Stats */}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="px-3 py-2 rounded-2xl shadow border">
-              <div className="text-xs text-slate-500">{UI[lang].points}</div>
-              <div className="text-xl font-semibold">{score}</div>
-            </div>
-            <div className="px-3 py-2 rounded-2xl shadow border">
-              <div className="text-xs text-slate-500">{UI[lang].right}</div>
-              <div className="text-xl font-semibold">{correctCount}</div>
-            </div>
-            <div className="px-3 py-2 rounded-2xl shadow border">
-              <div className="text-xs text-slate-500">{UI[lang].wrong}</div>
-              <div className="text-xl font-semibold">{wrongCount}</div>
-            </div>
-            <div className="px-3 py-2 rounded-2xl shadow border">
-              <div className="text-xs text-slate-500">{UI[lang].pending}</div>
-              <div className="text-xl font-semibold">{pendingCount}</div>
-            </div>
-          </div>
-
-          {/* Formulario */}
-          <div className="flex flex-col gap-3">
-            <form onSubmit={onSubmit} className="flex flex-col gap-2">
-              <input
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder={UI[lang].placeholder}
-                className="w-full px-4 py-3 rounded-2xl border shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-              <div className="flex gap-2">
-                <button type="submit" className="flex-1 px-4 py-3 rounded-2xl bg-sky-600 text-white shadow hover:bg-sky-700">
-                  {UI[lang].check}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => restart()}
-                  className="px-4 py-3 rounded-2xl border shadow hover:bg-slate-50"
-                >
-                  {UI[lang].reset}
-                </button>
-              </div>
-            </form>
-            <AnimatePresence>
-              {message && (
-                <motion.div
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -8 }}
-                  className="text-sm text-slate-700"
-                >
-                  {message}
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-
-          {/* Instrucciones */}
-          <div className="text-xs text-slate-500">
-            <ul className="list-disc pl-5 space-y-1">
-              {UI[lang].rules.map((r, i) => (
-                <li key={i} dangerouslySetInnerHTML={{ __html: r }} />
-              ))}
-            </ul>
-          </div>
-        </aside>
-
-        {/* Columna derecha: 75% ancho (mapa) */}
-        <main className="md:col-span-3">
-          <div ref={mapRef} className="w-full h-[calc(100vh-2rem)] rounded-2xl border shadow-sm overflow-hidden">
-            <ComposableMap
-              projection="geoAzimuthalEqualArea"
-              projectionConfig={{ rotate: [-15, -52, 0], scale: projectionScale }}
-              width={mapSize.w || undefined}
-              height={mapSize.h || undefined}
-              style={{ width: "100%", height: "100%" }}
-            >
-              <ZoomableGroup center={mapCenter} zoom={mapZoom} maxZoom={8} minZoom={0.9} filterZoomEvent={(evt) => evt.type !== 'wheel'}>
-                <Geographies geography={EUROPE_TOPO}>
-                  {({ geographies }) =>
-                    geographies.map((geo) => {
-                      let rawName = geo.properties?.NAME || geo.properties?.name || geo.properties?.ADMIN || "";
-                      if (NAME_NORMALIZATION_FIXES[rawName]) rawName = NAME_NORMALIZATION_FIXES[rawName];
-                      if (!ALLOWED_SET.has(rawName)) return null;
-                      const highlighted = isHighlighted(rawName);
-                      return (
-                        <Geography
-                          key={geo.rsmKey}
-                          geography={geo}
-                          onMouseEnter={() => {
-                            setHovered(rawName);
-                          }}
-                          onMouseLeave={() => setHovered(null)}
-                          style={{
-                            default: {
-                              fill: highlighted
-                                ? COLORS.highlightLevels[Math.min(errors, COLORS.highlightLevels.length - 1)]
-                                : countryFill(rawName),
-                              stroke: COLORS.stroke,
-                              strokeWidth: highlighted ? 1.5 : 0.75,
-                              outline: "none",
-                            },
-                            hover: {
-                              fill: highlighted
-                                ? COLORS.highlightLevels[Math.min(errors, COLORS.highlightLevels.length - 1)]
-                                : countryFill(rawName),
-                              stroke: COLORS.stroke,
-                              strokeWidth: 1.2,
-                              outline: "none",
-                            },
-                            pressed: {
-                              fill: highlighted
-                                ? COLORS.highlightLevels[Math.min(errors, COLORS.highlightLevels.length - 1)]
-                                : countryFill(rawName),
-                            },
-                          }}
-                        />
-                      );
-                    })
-                  }
-                </Geographies>
-                {/* Tooltips */}
-                <Geographies geography={EUROPE_TOPO}>
-                  {({ geographies }) =>
-                    geographies.map((geo) => {
-                      let rawName = geo.properties?.NAME || geo.properties?.name || geo.properties?.ADMIN || "";
-                      if (NAME_NORMALIZATION_FIXES[rawName]) rawName = NAME_NORMALIZATION_FIXES[rawName];
-                      if (!ALLOWED_SET.has(rawName)) return null;
-                      const st = statusByName[rawName];
-                      const isDone = st && st.state !== "pending";
-                      const show = isDone && (hovered === rawName || autoTooltipName === rawName);
-                      if (!show) return null;
-                      const [cx, cy] = geoCentroid(geo.geometry);
-                      const display = localizedCountryName(rawName, lang);
-                      return (
-                        <Marker key={`${geo.rsmKey}-tooltip`} coordinates={[cx, cy]}>
-                          {(() => {
-                            const attemptsUsed = st?.state === "ok" ? Math.min((st?.errors || 0) + 1, 4) : 4;
-                            const ok = st?.state === "ok";
-                            const bg = ok ? "#dcfce7" : "#fee2e2";
-                            const fg = ok ? "#166534" : "#991b1b";
-                            const icon = ok ? "✅" : "❌";
-                            return (
-                              <g transform="translate(-10, -32)" style={{ pointerEvents: "none" }}>
-                                <rect x={0} y={0} rx={8} ry={8} width={200} height={44} fill={bg} opacity={0.95} stroke={fg} />
-                                <text x={10} y={18} fontSize={13} fontWeight={700} fill={fg}>
-                                  {icon} {display}
-                                </text>
-                                <text x={10} y={34} fontSize={12} fontWeight={500} fill="#1f2937">
-                                  {UI[lang].attempts}: {attemptsUsed}/4
-                                </text>
-                              </g>
-                            );
-                          })()}
-                        </Marker>
-                      );
-                    })
-                  }
-                </Geographies>
-              </ZoomableGroup>
-            </ComposableMap>
-          </div>
-        </main>
-      </div>
-    </div>
-  );
-}
+    // i18n categorías
+    console.assert(tCat('es','rio') === 'río', "tCat español río");
+    console.assert(tCat('ca','bahia') === 'badia', "tCat català badia");
+  } catch (e) {
+    console.warn("Tests omitidos (OL o entorno no listo)", e && e.message);
+  }
+})();
